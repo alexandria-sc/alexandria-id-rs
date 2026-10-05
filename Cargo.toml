@@ -1,0 +1,25 @@
+[package]
+name = "alexandria-id"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Sign-in through Alexandria ID (Keycloak) for Alexandria's Rust products: OpenID Connect with discovery, PKCE, key rotation and RP-initiated logout."
+repository = "https://github.com/alexandria-sc/alexandria-id-rs"
+publish = false
+
+[dependencies]
+openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+rand = "0.8"
+base64 = "0.22"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+wiremock = "0.6"
+jsonwebtoken = "9"
+serde_json = "1"
+url = "2"
+sha2 = "0.10"
