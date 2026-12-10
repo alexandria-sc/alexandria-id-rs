@@ -136,6 +136,26 @@ impl Provider {
         })
     }
 
+    /// A machine client's access-token claims: a service account on the client-credentials
+    /// grant, carrying `org` and the roles its bounds hardcode. No nonce, no `at_hash`, and an
+    /// audience that is not this client — the resource server authorizes on roles and org.
+    fn machine_claims(&self) -> Value {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        json!({
+            "iss": self.issuer(),
+            "aud": "account",
+            "azp": "athena-acme-plutus-billing",
+            "sub": "service-account-athena-acme-plutus-billing",
+            "iat": now,
+            "exp": now + 300,
+            "roles": ["billing-write"],
+            "org": "acme",
+        })
+    }
+
     async fn jwks_fetches(&self) -> usize {
         self.server
             .received_requests()
@@ -421,6 +441,87 @@ async fn logout_ends_the_provider_session() {
         param(&pairs, "post_logout_redirect_uri"),
         Some("https://hermes.example/")
     );
+}
+
+#[tokio::test]
+async fn verifies_a_machine_access_token() {
+    let provider = Provider::start().await;
+    let client = provider.client();
+    let token = sign(&KEY_A, provider.machine_claims());
+
+    let identity = client.verify_access_token(&token).await.unwrap();
+    assert_eq!(
+        identity.subject,
+        "service-account-athena-acme-plutus-billing"
+    );
+    assert_eq!(identity.roles, vec!["billing-write".to_string()]);
+    assert_eq!(identity.org.as_deref(), Some("acme"));
+    assert!(identity.has_role("billing-write"));
+    // No sign-in claims: a machine token carries no email or name.
+    assert_eq!(identity.verified_email(), None);
+}
+
+#[tokio::test]
+async fn an_access_token_from_another_issuer_is_rejected() {
+    let provider = Provider::start().await;
+    let client = provider.client();
+    let mut claims = provider.machine_claims();
+    claims["iss"] = json!("https://evil.example/realms/alexandria");
+    let token = sign(&KEY_A, claims);
+
+    let result = client.verify_access_token(&token).await;
+    assert!(matches!(result, Err(Error::Rejected(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn an_expired_access_token_is_rejected() {
+    let provider = Provider::start().await;
+    let client = provider.client();
+    let mut claims = provider.machine_claims();
+    claims["exp"] = json!(1_000_000_000);
+    let token = sign(&KEY_A, claims);
+
+    let result = client.verify_access_token(&token).await;
+    assert!(matches!(result, Err(Error::Rejected(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn an_access_token_signed_by_an_unknown_key_is_rejected() {
+    let provider = Provider::start().await; // serves KEY_A only
+    let client = provider.client();
+    let token = sign(&KEY_B, provider.machine_claims());
+
+    let result = client.verify_access_token(&token).await;
+    assert!(matches!(result, Err(Error::Rejected(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_rotated_key_verifies_an_access_token_after_one_refresh() {
+    let provider = Provider::start().await;
+    let client = provider.client();
+    // A first verify primes the key cache with KEY_A.
+    client
+        .verify_access_token(&sign(&KEY_A, provider.machine_claims()))
+        .await
+        .unwrap();
+    assert_eq!(provider.jwks_fetches().await, 1);
+
+    // Keycloak rotates to KEY_B; the cached set no longer holds the signing key.
+    *provider.keys.0.lock().unwrap() = jwks(&[&KEY_B]);
+    let identity = client
+        .verify_access_token(&sign(&KEY_B, provider.machine_claims()))
+        .await
+        .unwrap();
+    assert_eq!(identity.org.as_deref(), Some("acme"));
+    assert_eq!(provider.jwks_fetches().await, 2);
+}
+
+#[tokio::test]
+async fn a_garbage_access_token_is_rejected() {
+    let provider = Provider::start().await;
+    let client = provider.client();
+    let result = client.verify_access_token("not-a-jwt").await;
+    assert!(matches!(result, Err(Error::Rejected(_))), "{result:?}");
 }
 
 #[tokio::test]

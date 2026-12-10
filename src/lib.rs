@@ -405,25 +405,51 @@ impl Client {
             }
         }
 
-        let extra = claims.additional_claims();
-        Ok(Identity {
-            issuer: claims.issuer().to_string(),
-            subject: claims.subject().to_string(),
-            email: claims.email().map(|e| e.to_string()),
-            email_verified: claims.email_verified() == Some(true),
-            name: claims
-                .name()
-                .and_then(|n| n.get(None))
-                .map(|n| n.to_string()),
-            preferred_username: claims.preferred_username().map(|u| u.to_string()),
-            picture: claims
-                .picture()
-                .and_then(|p| p.get(None))
-                .map(|p| p.to_string()),
-            roles: extra.roles.clone(),
-            org: extra.org.clone(),
-            impersonator: extra.impersonator.clone(),
-        })
+        Ok(identity_from_claims(claims))
+    }
+
+    /// Verifies an inbound access token minted by Alexandria ID and returns the [`Identity`] it
+    /// asserts. This is the machine side of the crate: a caller presents a bearer token — a
+    /// product's service account on the client-credentials grant, or a person's access token —
+    /// and the resource server checks it here rather than running a sign-in.
+    ///
+    /// Signature (against the realm's rotating keys, refreshed on an unknown key id just as
+    /// sign-in does), issuer and expiry are enforced; there is no nonce. The audience is
+    /// deliberately not pinned to this client: an Alexandria machine token is issued to its own
+    /// service-account client, and a product authorizes it by its `roles` and `org`. That is
+    /// sound because the `roles` claim is client-scoped — the realm fills it from one client's
+    /// role mapping — so a token minted for another client cannot carry this product's roles.
+    pub async fn verify_access_token(&self, access_token: &str) -> Result<Identity, Error> {
+        let metadata = self.metadata().await?;
+        let token: IdToken = access_token
+            .parse()
+            .map_err(|e| Error::Rejected(format!("the access token is malformed: {e}")))?;
+
+        match self.verify_signed_claims(&metadata, &token) {
+            // Signed with a key the cache does not hold yet: Keycloak rotated its keys.
+            Err(ClaimsVerificationError::SignatureVerification(
+                SignatureVerificationError::NoMatchingKey,
+            )) => {
+                let metadata = self.refresh_metadata(&metadata).await?;
+                self.verify_signed_claims(&metadata, &token)
+            }
+            result => result,
+        }
+        .map_err(|e| Error::Rejected(format!("the access token did not verify: {e}")))
+    }
+
+    /// Verifies a bearer JWT's signature, issuer and expiry — no nonce, no audience pin — and
+    /// reads its claims into an [`Identity`].
+    fn verify_signed_claims(
+        &self,
+        metadata: &ProviderMetadataWithLogout,
+        token: &IdToken,
+    ) -> Result<Identity, ClaimsVerificationError> {
+        let client = self.client(metadata);
+        let verifier = client.id_token_verifier().require_audience_match(false);
+        // An access token carries no nonce; accept its absence rather than require one.
+        let claims = token.claims(&verifier, |_: Option<&Nonce>| Ok::<(), String>(()))?;
+        Ok(identity_from_claims(claims))
     }
 
     fn client(&self, metadata: &ProviderMetadataWithLogout) -> OidcClient {
@@ -480,6 +506,33 @@ impl Client {
             metadata: metadata.clone(),
         });
         Ok(metadata)
+    }
+}
+
+/// Reads the claims Alexandria ID issues into an [`Identity`]. Shared by sign-in (the verified
+/// ID token) and [`Client::verify_access_token`] (an inbound access token), so a product reads
+/// identity the same way whoever is at the other end.
+fn identity_from_claims(
+    claims: &openidconnect::IdTokenClaims<AlexandriaClaims, CoreGenderClaim>,
+) -> Identity {
+    let extra = claims.additional_claims();
+    Identity {
+        issuer: claims.issuer().to_string(),
+        subject: claims.subject().to_string(),
+        email: claims.email().map(|e| e.to_string()),
+        email_verified: claims.email_verified() == Some(true),
+        name: claims
+            .name()
+            .and_then(|n| n.get(None))
+            .map(|n| n.to_string()),
+        preferred_username: claims.preferred_username().map(|u| u.to_string()),
+        picture: claims
+            .picture()
+            .and_then(|p| p.get(None))
+            .map(|p| p.to_string()),
+        roles: extra.roles.clone(),
+        org: extra.org.clone(),
+        impersonator: extra.impersonator.clone(),
     }
 }
 
