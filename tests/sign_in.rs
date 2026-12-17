@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use alexandria_id::{AuthorizeOptions, Client, Config, Error, Prompt};
+use alexandria_id::{AuthorizeOptions, Client, Config, Error, Prompt, ServiceClient, ServiceConfig};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
@@ -164,6 +164,40 @@ impl Provider {
             .iter()
             .filter(|r| r.url.path().ends_with("/certs"))
             .count()
+    }
+
+    /// How many grants hit the token endpoint — discovery and JWKS use other paths, so a path
+    /// ending `/token` is a grant.
+    async fn token_posts(&self) -> usize {
+        self.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with("/token"))
+            .count()
+    }
+
+    fn service_client(&self) -> ServiceClient {
+        ServiceClient::new(ServiceConfig {
+            issuer: self.issuer(),
+            client_id: "pharos-plutus-billing".into(),
+            client_secret: "service-secret".into(),
+        })
+        .unwrap()
+    }
+
+    /// Makes the token endpoint answer a client-credentials grant with this access token.
+    async fn grant_service_token(&self, access_token: &str, expires_in: u64) {
+        Mock::given(method("POST"))
+            .and(path("/realms/alexandria/protocol/openid-connect/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "expires_in": expires_in,
+            })))
+            .mount(&self.server)
+            .await;
     }
 }
 
@@ -548,4 +582,71 @@ async fn a_bad_issuer_is_a_configuration_error() {
         redirect_uri: "https://hermes.example/auth/callback".into(),
     });
     assert!(matches!(result, Err(Error::Config(_))));
+}
+
+#[tokio::test]
+async fn fetches_and_caches_a_service_token() {
+    let provider = Provider::start().await;
+    provider.grant_service_token("service-access-token", 300).await;
+    let client = provider.service_client();
+
+    assert_eq!(client.token().await.unwrap(), "service-access-token");
+    // A second call is served from the cache: no second grant.
+    assert_eq!(client.token().await.unwrap(), "service-access-token");
+    assert_eq!(provider.token_posts().await, 1);
+
+    // The grant was a client-credentials grant carrying the client's id and secret.
+    let requests = provider.server.received_requests().await.unwrap();
+    let grant = requests
+        .iter()
+        .find(|r| r.url.path().ends_with("/token"))
+        .unwrap();
+    let body: Vec<(String, String)> = url::form_urlencoded::parse(&grant.body)
+        .into_owned()
+        .collect();
+    assert_eq!(param(&body, "grant_type"), Some("client_credentials"));
+    assert_eq!(param(&body, "client_id"), Some("pharos-plutus-billing"));
+    assert_eq!(param(&body, "client_secret"), Some("service-secret"));
+}
+
+#[tokio::test]
+async fn refetches_a_service_token_near_expiry() {
+    let provider = Provider::start().await;
+    // A token that expires within the refresh skew is due for renewal at once, so the next
+    // call fetches a fresh one rather than reusing it.
+    provider.grant_service_token("service-access-token", 1).await;
+    let client = provider.service_client();
+
+    client.token().await.unwrap();
+    client.token().await.unwrap();
+    assert_eq!(provider.token_posts().await, 2);
+}
+
+#[tokio::test]
+async fn a_refused_service_client_is_a_configuration_error() {
+    let provider = Provider::start().await;
+    Mock::given(method("POST"))
+        .and(path("/realms/alexandria/protocol/openid-connect/token"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": "invalid_client",
+            "error_description": "Invalid client or Invalid client credentials",
+        })))
+        .mount(&provider.server)
+        .await;
+    let client = provider.service_client();
+
+    let result = client.token().await;
+    assert!(matches!(result, Err(Error::Config(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn an_unreachable_provider_yields_no_service_token() {
+    let client = ServiceClient::new(ServiceConfig {
+        issuer: "http://127.0.0.1:9/realms/alexandria".into(),
+        client_id: "pharos-plutus-billing".into(),
+        client_secret: "service-secret".into(),
+    })
+    .unwrap();
+    let result = client.token().await;
+    assert!(matches!(result, Err(Error::Unavailable(_))), "{result:?}");
 }

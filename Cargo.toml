@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["sync"] }

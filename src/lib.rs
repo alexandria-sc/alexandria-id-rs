@@ -509,6 +509,153 @@ impl Client {
     }
 }
 
+/// How long before a service token's expiry a fresh one is fetched, so a request never
+/// leaves carrying a token that expires in flight.
+const TOKEN_REFRESH_SKEW: Duration = Duration::from_secs(60);
+
+/// What a machine (service-account) client needs to authenticate as itself: no redirect URI
+/// and no person. Alexandria ID issues the token to the client's own service account on the
+/// OAuth2 client-credentials grant, and stamps the client's `org` and roles into it — so the
+/// product at the other end authorizes the call by those, not by who is signed in.
+#[derive(Clone)]
+pub struct ServiceConfig {
+    /// The realm's issuer, e.g. `https://auth.alexandria.sc/realms/alexandria`. Discovery
+    /// reads the token endpoint from here.
+    pub issuer: String,
+    /// The machine client, e.g. `pharos-plutus-billing`.
+    pub client_id: String,
+    /// A machine client is always confidential.
+    pub client_secret: String,
+}
+
+struct CachedToken {
+    value: String,
+    /// When to fetch a fresh token: the issued token's expiry, less [`TOKEN_REFRESH_SKEW`].
+    renew_at: Instant,
+}
+
+/// A first-party service's own access token, for calling another Alexandria product
+/// machine-to-machine. Create it once and share it: it caches the token and fetches a new one
+/// shortly before the old expires, so a caller asks for [`ServiceClient::token`] each time and
+/// attaches it as a bearer without minding the lifecycle.
+pub struct ServiceClient {
+    config: ServiceConfig,
+    issuer: IssuerUrl,
+    http: reqwest::Client,
+    /// The token endpoint from discovery, kept after the first fetch: a realm does not move it.
+    token_endpoint: RwLock<Option<String>>,
+    token: RwLock<Option<CachedToken>>,
+}
+
+impl ServiceClient {
+    pub fn new(config: ServiceConfig) -> Result<Self, Error> {
+        let issuer = IssuerUrl::new(config.issuer.clone())
+            .map_err(|e| Error::Config(format!("issuer {:?} is not a URL: {e}", config.issuer)))?;
+        // Redirects are refused rather than followed: a token request that chases redirects can
+        // be steered into replaying the client's credentials somewhere they were never meant to
+        // go.
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .map_err(|e| Error::Config(format!("could not build an HTTP client: {e}")))?;
+        Ok(Self {
+            config,
+            issuer,
+            http,
+            token_endpoint: RwLock::new(None),
+            token: RwLock::new(None),
+        })
+    }
+
+    pub fn config(&self) -> &ServiceConfig {
+        &self.config
+    }
+
+    /// A valid bearer token for this service, the cached one while it is fresh, otherwise a
+    /// newly fetched one. Attach it as `Authorization: Bearer <token>`.
+    pub async fn token(&self) -> Result<String, Error> {
+        if let Some(t) = self.token.read().await.as_ref() {
+            if Instant::now() < t.renew_at {
+                return Ok(t.value.clone());
+            }
+        }
+        self.fetch_token().await
+    }
+
+    async fn fetch_token(&self) -> Result<String, Error> {
+        let mut cached = self.token.write().await;
+        // A request that queued on the lock uses the token the one before it fetched.
+        if let Some(t) = cached.as_ref() {
+            if Instant::now() < t.renew_at {
+                return Ok(t.value.clone());
+            }
+        }
+        let endpoint = self.token_endpoint().await?;
+        let response = self
+            .http
+            .post(&endpoint)
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", self.config.client_id.as_str()),
+                ("client_secret", self.config.client_secret.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| Error::Unavailable(format!("the token request failed: {e}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            // A 4xx means the client id/secret or its grant is wrong: a deployment fault, not a
+            // transient one, so it is not worth retrying.
+            return Err(if status.is_client_error() {
+                Error::Config(format!(
+                    "the token endpoint refused the client ({status}): {body}"
+                ))
+            } else {
+                Error::Unavailable(format!("the token endpoint failed ({status}): {body}"))
+            });
+        }
+        let body: ClientCredentialsResponse = response
+            .json()
+            .await
+            .map_err(|e| Error::Unavailable(format!("the token response was unreadable: {e}")))?;
+        let lifetime = Duration::from_secs(body.expires_in.unwrap_or(60));
+        *cached = Some(CachedToken {
+            value: body.access_token.clone(),
+            renew_at: Instant::now() + lifetime.saturating_sub(TOKEN_REFRESH_SKEW),
+        });
+        Ok(body.access_token)
+    }
+
+    /// The realm's token endpoint from discovery, cached after the first fetch.
+    async fn token_endpoint(&self) -> Result<String, Error> {
+        if let Some(e) = self.token_endpoint.read().await.as_ref() {
+            return Ok(e.clone());
+        }
+        let mut cached = self.token_endpoint.write().await;
+        if let Some(e) = cached.as_ref() {
+            return Ok(e.clone());
+        }
+        let metadata = ProviderMetadataWithLogout::discover_async(self.issuer.clone(), &self.http)
+            .await
+            .map_err(|e| Error::Unavailable(format!("discovery failed: {e}")))?;
+        let endpoint = metadata
+            .token_endpoint()
+            .ok_or_else(|| Error::Config("the provider publishes no token endpoint".into()))?
+            .to_string();
+        *cached = Some(endpoint.clone());
+        Ok(endpoint)
+    }
+}
+
+#[derive(Deserialize)]
+struct ClientCredentialsResponse {
+    access_token: String,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
+
 /// Reads the claims Alexandria ID issues into an [`Identity`]. Shared by sign-in (the verified
 /// ID token) and [`Client::verify_access_token`] (an inbound access token), so a product reads
 /// identity the same way whoever is at the other end.
